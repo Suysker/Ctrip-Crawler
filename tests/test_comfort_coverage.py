@@ -18,7 +18,8 @@ requires_camoufox = pytest.mark.skipif(
 
 
 async def collect_fixture(count, *, debounce_ms=0, response_delay=0, blocked_card=False,
-                          comfort_timeout=15, max_candidates=64, body_reads=None, rate_limited=False):
+                          comfort_timeout=15, max_candidates=64, body_reads=None, rate_limited=False,
+                          codeshare=False):
     app = load_sections("imports", "config", "processing", "browser")
     config = dict(app.DEFAULT_CONFIG, headless=True, comft_flight=True,
                   comfort_timeout=comfort_timeout, max_candidates=max_candidates)
@@ -26,6 +27,8 @@ async def collect_fixture(count, *, debounce_ms=0, response_delay=0, blocked_car
     items, cards = [], []
     for index in range(count):
         marketing, operating = f"MU{1000 + index}", f"FM{2000 + index}"
+        if codeshare:
+            operating = "FM2000"
         item = processing_fixtures.itinerary(identity=f"itinerary-{index}", number=marketing)
         item["flightSegments"][0]["flightList"][0]["operateFlightNo"] = operating
         items.append(item)
@@ -94,7 +97,7 @@ async def collect_fixture(count, *, debounce_ms=0, response_delay=0, blocked_car
 
         await session.context.route("**/getFlightComfort", respond)
         began = time.monotonic()
-        result = await asyncio.wait_for(session.collect(task(), 30), comfort_timeout + 5)
+        result = await asyncio.wait_for(session.collect(task(), max(30, comfort_timeout + 15)), comfort_timeout + 5)
         return result, requested, time.monotonic() - began
     finally:
         await session.close()
@@ -141,6 +144,36 @@ def test_normal_debounce_can_start_a_request_before_pointer_leaves():
     ))
     assert result["comfort_status"] == "complete", result["comfort_summary"]
     assert len(set(requested)) == len(requested) == 4
+
+
+@requires_camoufox
+@pytest.mark.parametrize("comfort_timeout,complete", [(15, False), (40, True)])
+def test_dense_native_debounce_gets_useful_coverage_within_its_budget(comfort_timeout, complete, record_property):
+    result, requested, elapsed = asyncio.run(collect_fixture(
+        70, debounce_ms=300, comfort_timeout=comfort_timeout,
+    ))
+    covered = result["comfort_summary"]["covered_flights"]
+    record_property("elapsed_seconds", round(elapsed, 3))
+    record_property("comfort_summary", json.dumps(result["comfort_summary"], ensure_ascii=False))
+    assert covered == len(set(requested))
+    assert elapsed < comfort_timeout + 5
+    if complete:
+        assert covered == 70
+        assert result["comfort_status"] == "complete"
+    else:
+        assert 0 < covered < 70, result["comfort_summary"]
+        assert result["comfort_status"] == "partial"
+
+
+@requires_camoufox
+def test_available_codeshare_card_is_used_after_an_unhoverable_alias():
+    result, requested, _ = asyncio.run(collect_fixture(
+        2, codeshare=True, blocked_card=True,
+    ))
+    assert result["comfort_status"] == "complete", result["comfort_summary"]
+    assert requested == ["FM2000"]
+    assert result["comfort_summary"]["result_flights"] == 1
+    assert result["comfort_summary"]["covered_rows"] == 2
 
 
 @requires_camoufox

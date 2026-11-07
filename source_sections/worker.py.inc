@@ -39,27 +39,94 @@ class _ParentConnection:
         self._connection.close()
 
 
-def _terminate_owned_processes(identities, timeout=2.0):
+@contextlib.contextmanager
+def _linux_pidfd(pid):
+    descriptor = os.pidfd_open(pid, 0)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _wait_linux_process_exit(descriptors, timeout):
+    """Observe whole thread-group exit, then reap only waitable children."""
+    import select
+    pending = set(descriptors)
+    poller = select.poll()
+    for descriptor in pending:
+        poller.register(descriptor, select.POLLIN)
+    deadline = time.monotonic() + timeout
+    while pending:
+        milliseconds = math.ceil(max(0.0, deadline - time.monotonic()) * 1000)
+        for descriptor, events in poller.poll(milliseconds):
+            if not events & (select.POLLIN | select.POLLHUP):
+                raise CrawlerError('process_cleanup', '无法观察自有进程的终止状态')
+            try:
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass  # The real parent owns this exited process's status.
+            pending.remove(descriptor)
+            poller.unregister(descriptor)
+        if time.monotonic() >= deadline:
+            break
+    return pending
+
+
+def check_process_environment():
+    if sys.platform != 'linux':
+        return
+    try:
+        with _linux_pidfd(os.getpid()) as descriptor:
+            signal.pidfd_send_signal(descriptor, 0, None, 0)
+            _wait_linux_process_exit({descriptor}, 0)
+            try:
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass  # A process cannot reap itself. The kernel accepted P_PIDFD.
+    except (AttributeError, OSError) as exc:
+        raise CrawlerError('environment_invalid',
+                           'Linux 进程清理需要允许 pidfd_open、pidfd_send_signal、poll 和 waitid(P_PIDFD)') from exc
+
+
+def _terminate_linux_processes(identities, timeout):
     import psutil
+    try:
+        with contextlib.ExitStack() as resources:
+            descriptors = set()
+            for pid, created in reversed(list(identities.items())):
+                try:
+                    process = psutil.Process(int(pid))
+                    if process.create_time() != created:
+                        continue
+                    descriptor = resources.enter_context(_linux_pidfd(process.pid))
+                    # Confirm that the descriptor bound the validated identity.
+                    if process.is_running():
+                        descriptors.add(descriptor)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    continue
+            pending = _wait_linux_process_exit(descriptors, 0)
+            for signum in (signal.SIGTERM, signal.SIGKILL):
+                for descriptor in pending:
+                    try:
+                        signal.pidfd_send_signal(descriptor, signum, None, 0)
+                    except ProcessLookupError:
+                        pass  # A bound process may exit before the signal.
+                pending = _wait_linux_process_exit(pending, timeout)
+            if pending:
+                raise CrawlerError('process_cleanup', '自有浏览器进程未能在关闭期限内退出')
+    except (AttributeError, OSError, psutil.AccessDenied) as exc:
+        raise CrawlerError('process_cleanup', '无法确认自有进程是否已经终止') from exc
 
-    def is_live(process):
-        try:
-            if not process.is_running():
-                return False
-            if process.status() != psutil.STATUS_ZOMBIE:
-                return True
-            # A zombie has already exited. Only its parent can reap it.
-            if process.ppid() == os.getpid():
-                process.wait(timeout=0)
-            return False
-        except psutil.NoSuchProcess:
-            return False
 
+def _terminate_owned_processes(identities, timeout=2.0):
+    if sys.platform == 'linux':
+        return _terminate_linux_processes(identities, timeout)
+    import psutil
     processes = []
     for pid, created in reversed(list(identities.items())):
         try:
             process = psutil.Process(int(pid))
-            if process.create_time() == created and is_live(process):
+            if process.create_time() == created:
                 process.terminate()
                 processes.append(process)
         except psutil.NoSuchProcess:
@@ -67,14 +134,13 @@ def _terminate_owned_processes(identities, timeout=2.0):
         except psutil.AccessDenied as exc:
             raise CrawlerError('process_cleanup', '无法终止当前运行拥有的进程') from exc
     _, alive = psutil.wait_procs(processes, timeout=timeout)
-    alive = [process for process in alive if is_live(process)]
     for process in alive:
         try:
             process.kill()
         except psutil.NoSuchProcess:
             pass
     _, alive = psutil.wait_procs(alive, timeout=timeout)
-    if any(is_live(process) for process in alive):
+    if alive:
         raise CrawlerError('process_cleanup', '自有浏览器进程未能在关闭期限内退出')
 
 

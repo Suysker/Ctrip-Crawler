@@ -49,7 +49,7 @@ from urllib.parse import urlparse, urlencode
 from zoneinfo import ZoneInfo
 
 SCHEMA_VERSION = 1
-VERSION = '4.1.1'
+VERSION = '4.1.2'
 BROWSER_BUILD = 'official/152.0.4-beta.29'
 RUNTIME_REQUIREMENTS = {
     'camoufox': '0.5.8', 'playwright': '1.60.0', 'fpgen': '1.3.0',
@@ -495,6 +495,7 @@ def check_environment():
             failures.append(f'{package}=={expected}: 未安装')
     if failures:
         raise CrawlerError('environment_invalid', '\n'.join(failures) + '\n安装命令见脚本顶部或 --help。')
+    check_process_environment()
 
 # ================ files ================
 # File publication and finite account-pool persistence.
@@ -1801,7 +1802,7 @@ class BrowserSession:
                               if number in aliases}
         early_limit = next((item for item in traffic["limits"].items() if item[0] in aliases), None)
         traffic["limits"] = dict([early_limit]) if early_limit is not None else {}
-        visited = set().union(*(traffic[kind] for kind in ("sent", "received", "failed")))
+        attempted = set().union(*(traffic[kind] for kind in ("sent", "received", "failed")))
         read_failure = None
 
         def action_ms(until):
@@ -1878,7 +1879,7 @@ class BrowserSession:
 
         try:
             pump_responses()
-            if targets - visited and time.monotonic() < deadline and not traffic["truncated"]:
+            if targets - attempted and time.monotonic() < deadline and not traffic["truncated"]:
                 locators = page.locator(".flight-item .plane-No")
                 timeout_reason = "page_cards_timeout"
                 try:
@@ -1891,7 +1892,7 @@ class BrowserSession:
                             break
                         count = await locators.count()
                         if index >= count:
-                            if all(number in visited or requested(number) for number in targets):
+                            if all(requested(number) for number in targets):
                                 break
                             timeout_reason = "page_pagination_timeout"
                             await locators.last.scroll_into_view_if_needed(timeout=action_ms(deadline))
@@ -1906,11 +1907,10 @@ class BrowserSession:
                                 "count => document.querySelectorAll('.flight-item .plane-No').length > count",
                                 arg=count, timeout=action_ms(deadline))
                             continue
-                        # Share the remaining time across unvisited targets.
-                        # Inspecting, hovering and native request startup spend
-                        # the same slice rather than receiving separate timeouts.
+                        # Give remaining targets a bounded chance to expose an
+                        # interactive card, including later marketing aliases.
                         card_deadline = now + min(self.config.get("action_timeout", 10),
-                                                  (deadline - now) / max(1, len(targets) - len(visited)))
+                                                  (deadline - now) / max(1, len(targets) - len(attempted)))
                         locator = locators.nth(index)
                         index += 1
                         try:
@@ -1921,9 +1921,9 @@ class BrowserSession:
                             errors.add("page_card_read_timeout")
                             continue
                         operating = aliases.get(number)
-                        if operating is None or operating in visited:
+                        if operating is None or requested(operating):
                             continue
-                        visited.add(operating)
+                        attempted.add(operating)
                         for _ in range(2):
                             await wait_for_change(has_slot, card_deadline)
                             if requested(operating) or time.monotonic() >= card_deadline or traffic["truncated"]:
@@ -1935,8 +1935,11 @@ class BrowserSession:
                             except BrowserTimeout:
                                 errors.add("page_hover_timeout")
                                 continue
+                            # Native hover delays need the existing action
+                            # timeout even when many targets remain unvisited.
+                            request_deadline = min(deadline, time.monotonic() + self.config.get("action_timeout", 10))
                             await wait_for_change(lambda: requested(operating) or traffic["truncated"],
-                                                  card_deadline)
+                                                  request_deadline)
                             if not requested(operating):
                                 errors.add("page_hover_no_request")
                             break
@@ -2360,27 +2363,94 @@ class _ParentConnection:
         self._connection.close()
 
 
-def _terminate_owned_processes(identities, timeout=2.0):
+@contextlib.contextmanager
+def _linux_pidfd(pid):
+    descriptor = os.pidfd_open(pid, 0)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _wait_linux_process_exit(descriptors, timeout):
+    """Observe whole thread-group exit, then reap only waitable children."""
+    import select
+    pending = set(descriptors)
+    poller = select.poll()
+    for descriptor in pending:
+        poller.register(descriptor, select.POLLIN)
+    deadline = time.monotonic() + timeout
+    while pending:
+        milliseconds = math.ceil(max(0.0, deadline - time.monotonic()) * 1000)
+        for descriptor, events in poller.poll(milliseconds):
+            if not events & (select.POLLIN | select.POLLHUP):
+                raise CrawlerError('process_cleanup', '无法观察自有进程的终止状态')
+            try:
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass  # The real parent owns this exited process's status.
+            pending.remove(descriptor)
+            poller.unregister(descriptor)
+        if time.monotonic() >= deadline:
+            break
+    return pending
+
+
+def check_process_environment():
+    if sys.platform != 'linux':
+        return
+    try:
+        with _linux_pidfd(os.getpid()) as descriptor:
+            signal.pidfd_send_signal(descriptor, 0, None, 0)
+            _wait_linux_process_exit({descriptor}, 0)
+            try:
+                os.waitid(os.P_PIDFD, descriptor, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass  # A process cannot reap itself. The kernel accepted P_PIDFD.
+    except (AttributeError, OSError) as exc:
+        raise CrawlerError('environment_invalid',
+                           'Linux 进程清理需要允许 pidfd_open、pidfd_send_signal、poll 和 waitid(P_PIDFD)') from exc
+
+
+def _terminate_linux_processes(identities, timeout):
     import psutil
+    try:
+        with contextlib.ExitStack() as resources:
+            descriptors = set()
+            for pid, created in reversed(list(identities.items())):
+                try:
+                    process = psutil.Process(int(pid))
+                    if process.create_time() != created:
+                        continue
+                    descriptor = resources.enter_context(_linux_pidfd(process.pid))
+                    # Confirm that the descriptor bound the validated identity.
+                    if process.is_running():
+                        descriptors.add(descriptor)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    continue
+            pending = _wait_linux_process_exit(descriptors, 0)
+            for signum in (signal.SIGTERM, signal.SIGKILL):
+                for descriptor in pending:
+                    try:
+                        signal.pidfd_send_signal(descriptor, signum, None, 0)
+                    except ProcessLookupError:
+                        pass  # A bound process may exit before the signal.
+                pending = _wait_linux_process_exit(pending, timeout)
+            if pending:
+                raise CrawlerError('process_cleanup', '自有浏览器进程未能在关闭期限内退出')
+    except (AttributeError, OSError, psutil.AccessDenied) as exc:
+        raise CrawlerError('process_cleanup', '无法确认自有进程是否已经终止') from exc
 
-    def is_live(process):
-        try:
-            if not process.is_running():
-                return False
-            if process.status() != psutil.STATUS_ZOMBIE:
-                return True
-            # A zombie has already exited. Only its parent can reap it.
-            if process.ppid() == os.getpid():
-                process.wait(timeout=0)
-            return False
-        except psutil.NoSuchProcess:
-            return False
 
+def _terminate_owned_processes(identities, timeout=2.0):
+    if sys.platform == 'linux':
+        return _terminate_linux_processes(identities, timeout)
+    import psutil
     processes = []
     for pid, created in reversed(list(identities.items())):
         try:
             process = psutil.Process(int(pid))
-            if process.create_time() == created and is_live(process):
+            if process.create_time() == created:
                 process.terminate()
                 processes.append(process)
         except psutil.NoSuchProcess:
@@ -2388,14 +2458,13 @@ def _terminate_owned_processes(identities, timeout=2.0):
         except psutil.AccessDenied as exc:
             raise CrawlerError('process_cleanup', '无法终止当前运行拥有的进程') from exc
     _, alive = psutil.wait_procs(processes, timeout=timeout)
-    alive = [process for process in alive if is_live(process)]
     for process in alive:
         try:
             process.kill()
         except psutil.NoSuchProcess:
             pass
     _, alive = psutil.wait_procs(alive, timeout=timeout)
-    if any(is_live(process) for process in alive):
+    if alive:
         raise CrawlerError('process_cleanup', '自有浏览器进程未能在关闭期限内退出')
 
 
@@ -2851,6 +2920,8 @@ RECOVERABLE_FAILURES = frozenset({
     'proxy_access_denied', 'proxy_unavailable', 'worker_startup_exhausted',
 })
 PROXY_FAILURES = frozenset({'proxy_access_denied', 'proxy_unavailable'})
+ACCOUNT_FAILURE_STATES = {'needs_auth': 'cooldown', 'challenge': 'cooldown',
+                         'credentials_invalid': 'disabled', 'account_disabled': 'disabled'}
 LEGACY_RECOVERY_DEFAULTS = {'auto_recovery_rounds': 12, 'auto_recovery_cooldown': 300.0}
 
 
@@ -2899,6 +2970,9 @@ class Runner:
             'at': utc_now(), 'attempt_id': current.get('attempt_id'),
             'worker_generation': self.generation, 'diagnostic': diagnostic,
         }
+        if stage == 'collect' and error.code in ACCOUNT_FAILURE_STATES and self.alias is not None:
+            self.control['last_error']['account_failure'] = {
+                'alias': self.alias, 'pool_revision': self.pool.record(self.alias)['pool_revision']}
         if (current and self.config['auto_recovery_rounds']
                 and (error.code in PROXY_FAILURES or
                      (stage == 'parent.prepare' and error.code in RECOVERABLE_FAILURES))):
@@ -3021,6 +3095,47 @@ class Runner:
         current = self.control.get('current') or {}
         return error.get('code') if error.get('task_index') == current.get('index') else None
 
+    def _recover_account_failure(self):
+        current = self.control['current']
+        error = self.control.get('last_error') or {}
+        code, alias = error.get('code'), current.get('account_alias')
+        if not self.config['login_allowed'] or alias not in self.pool.config:
+            return None
+        self.pool.reconcile(control=self.control, control_path=self.control_path)
+        blocked = self.control.get('blocked_accounts', {})
+        record = self.pool.record(alias)
+        mutation = record.get('mutation') or {}
+        source, effect = mutation.get('source', {}), mutation.get('effect', {})
+        if (alias in blocked and effect.get('block') is True
+                and source.get('run_id') == self.control.get('run_id')
+                and source.get('task_index') == current['index']
+                and source.get('attempt_id') == current.get('attempt_id')):
+            # The completed block is the switch decision. A later error can
+            # replace the diagnostic while this decision retains its identity.
+            return alias
+        if (code not in ACCOUNT_FAILURE_STATES or error.get('task_index') != current['index']
+                or error.get('attempt_id') != current.get('attempt_id')):
+            return None
+        evidence = error.get('account_failure')
+        if evidence is None:
+            # Existing batches can prove the completed mark through their block.
+            phase = (error.get('diagnostic') or {}).get('stage', '')
+            if (alias not in blocked or blocked[alias].get('reason') != code
+                    or not (phase == 'collect' or phase.startswith('collect.'))):
+                return None
+        else:
+            if (not isinstance(evidence, dict) or evidence.get('alias') != alias
+                    or type(evidence.get('pool_revision')) is not int or evidence['pool_revision'] < 0):
+                raise CrawlerError('state_invalid', '账号失败的恢复证据无效')
+            authenticated = record.get('last_explicit_login') or {}
+            if authenticated.get('pool_revision', -1) > evidence['pool_revision']:
+                return None
+            if alias not in blocked:
+                # Replay a failure interrupted before AccountPool's own journal
+                # published the block. A completed mark is never refreshed.
+                self._mark_account_failure(code, alias=alias)
+        return alias
+
     def _check_stop(self):
         if self.stop_requested:
             raise StopRequested(self.stop_signal)
@@ -3114,14 +3229,6 @@ class Runner:
             # Inspect every entry before terminating any process. Inspection
             # denial is not evidence that a resource is absent.
             _terminate_owned_processes(matching)
-            for pid, created in matching.items():
-                try:
-                    process = psutil.Process(pid)
-                    if (process.create_time() == created and process.is_running()
-                            and process.status() != psutil.STATUS_ZOMBIE):
-                        raise CrawlerError('process_cleanup', '已记录的自有进程未能退出')
-                except psutil.NoSuchProcess:
-                    continue
         except psutil.AccessDenied as exc:
             raise CrawlerError('process_cleanup', '无法确认或清理已记录进程的权限') from exc
         atomic_json(owner_path, dict(record, processes={}, recovered_at=utc_now()))
@@ -3257,20 +3364,30 @@ class Runner:
                     raise
         raise CrawlerError('worker_startup_exhausted', '浏览器启动次数已耗尽，进度已保存')
 
-    def _mark_account(self, state, reason, *, seconds=None):
-        if self.alias is None:
+    def _mark_account(self, state, reason, *, seconds=None, alias=None):
+        alias = self.alias if alias is None else alias
+        if alias is None:
             raise CrawlerError('needs_auth', '匿名会话需要认证，请配置账号池')
         until = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat() if seconds else None
-        self.pool.mark(self.alias, state, reason, cooldown_until=until,
+        self.pool.mark(alias, state, reason, cooldown_until=until,
                        control_path=self.control_path, control=self.control,
                        source={'run_id': self.control.get('run_id'), 'task_index': self.control.get('cursor'),
                                'attempt_id': (self.control.get('current') or {}).get('attempt_id')})
 
+    def _mark_account_failure(self, code, *, alias=None):
+        state = ACCOUNT_FAILURE_STATES[code]
+        self._mark_account(state, code, alias=alias,
+                           seconds=self.config['cooldown_seconds'] if state == 'cooldown' else None)
+
+    def _select_account(self):
+        self.pool.reconcile(control=self.control, control_path=self.control_path)
+        return self.pool.select(self.alias or self.control.get('preferred_alias'),
+                                self.control.get('blocked_accounts', {}))
+
     def _choose_account(self):
         if not self.config['login_allowed']:
             return None
-        self.pool.reconcile(control=self.control, control_path=self.control_path)
-        alias = self.pool.select(self.alias or self.control.get('preferred_alias'), self.control.get('blocked_accounts', {}))
+        alias = self._select_account()
         if alias is None:
             reasons = {a: self.pool.record(a)['state'] for a in self.pool.config}
             self.control['pool_summary'] = reasons
@@ -3521,6 +3638,7 @@ class Runner:
                 self.save()
             while True:
                 self._check_stop()
+                failed_alias = self._recover_account_failure()
                 current = self.control['current']
                 pending = current.get('pending_recovery')
                 if pending:
@@ -3532,7 +3650,11 @@ class Runner:
                 # A completed cooldown is consumed only by the next dispatch.
                 # Restarting during the wait must not append a second round.
                 if current['attempt_count'] >= current['max_attempts'] or current['work_used'] >= self._task_budget():
-                    if code in RECOVERABLE_FAILURES and self.config['auto_recovery_rounds']:
+                    recoverable = code in RECOVERABLE_FAILURES
+                    if self.config['auto_recovery_rounds'] and not recoverable and failed_alias is not None:
+                        candidate = self._select_account()
+                        recoverable = candidate is not None and candidate != failed_alias
+                    if self.config['auto_recovery_rounds'] and recoverable:
                         self._schedule_recovery(code)
                     else:
                         raise CrawlerError('task_exhausted', '当前任务预算已耗尽；resume 不会重置预算')
@@ -3568,19 +3690,17 @@ class Runner:
                         raise
                     settle_attempt(self.control, time.monotonic() - began)
                     self._record_failure(exc, 'collect', task['index'])
-                    if exc.code in ('needs_auth', 'challenge') and self.alias is not None:
-                        if self.config['challenge_policy'] == 'wait_then_switch':
+                    if exc.code in ACCOUNT_FAILURE_STATES and self.alias is not None:
+                        if (ACCOUNT_FAILURE_STATES[exc.code] == 'cooldown'
+                                and self.config['challenge_policy'] == 'wait_then_switch'):
                             try:
                                 self._authenticate(manual=True)
                                 continue
                             except CrawlerError as auth_error:
                                 if auth_error.code not in ('needs_auth', 'auth_timeout', 'auth_failed', 'worker_timeout', 'response_timeout', 'account_unavailable'):
                                     raise
-                        self._mark_account('cooldown', exc.code, seconds=self.config['cooldown_seconds'])
-                        self._close_worker()
-                        continue
-                    if exc.code in ('credentials_invalid', 'account_disabled') and self.alias is not None:
-                        self._mark_account('disabled', exc.code)
+                        else:
+                            self._mark_account_failure(exc.code)
                         self._close_worker()
                         continue
                     if exc.code == 'rate_limited':

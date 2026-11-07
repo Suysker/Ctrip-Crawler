@@ -58,6 +58,24 @@ def fixture_worker(connection, config, identity, state):
     app = load_artifact(Path(os.environ['CTRIP_LIFECYCLE_ARTIFACT']))
     control_path = Path(os.environ['CTRIP_LIFECYCLE_CONTROL'])
     markers = Path(os.environ['CTRIP_LIFECYCLE_MARKERS'])
+    if os.environ.get('CTRIP_LIFECYCLE_LEADER_ZOMBIE'):
+        import psutil
+        from playwright._impl._transport import PipeTransport
+        real_connect, real_run = PipeTransport.connect, PipeTransport.run
+
+        async def traced_connect(transport):
+            await real_connect(transport)
+            event('driver_started', driver_pid=transport._proc.pid,
+                  memory_available=psutil.virtual_memory().available)
+
+        async def traced_run(transport):
+            try:
+                return await real_run(transport)
+            finally:
+                event('driver_exit', driver_pid=transport._proc.pid,
+                      returncode=transport._proc.returncode)
+
+        PipeTransport.connect, PipeTransport.run = traced_connect, traced_run
 
     class FixtureBrowser(app.BrowserSession):
         async def start(self):
@@ -87,7 +105,13 @@ def fixture_worker(connection, config, identity, state):
                     while not app.read_json(control_path).get('release'):
                         await asyncio.sleep(0.05)
                 if control['phase'] == 'kill' and origin == 'bbb' and departure == '2099-01-01':
-                    app.atomic_json(markers / 'kill-ready.json', {'worker_pid': os.getpid()})
+                    descendant = {}
+                    if binary := os.environ.get('CTRIP_LIFECYCLE_LEADER_ZOMBIE'):
+                        import psutil
+                        child = subprocess.Popen([binary])
+                        descendant = {'descendant_pid': child.pid,
+                                      'descendant_created': psutil.Process(child.pid).create_time()}
+                    app.atomic_json(markers / 'kill-ready.json', {'worker_pid': os.getpid(), **descendant})
                     await asyncio.sleep(30)
                 if control['phase'] == 'finish' and origin == 'bbb' and departure == '2099-01-01' and control['failures'] < 2:
                     app.atomic_json(control_path, dict(control, failures=control['failures'] + 1))
@@ -114,6 +138,30 @@ def fixture_worker(connection, config, identity, state):
 
 def child_main():
     app = load_artifact(Path(os.environ['CTRIP_LIFECYCLE_ARTIFACT']))
+    if os.environ.get('CTRIP_LIFECYCLE_LEADER_ZOMBIE'):
+        real_cleanup = app._terminate_owned_processes
+
+        def traced_cleanup(*args, **kwargs):
+            try:
+                return real_cleanup(*args, **kwargs)
+            except Exception as error:
+                import traceback
+                trace = error.__traceback__
+                while trace:
+                    if trace.tb_frame.f_code.co_name == 'wait_pid_pidfd_open':
+                        pid = trace.tb_frame.f_locals['pid']
+                        try:
+                            status = (Path('/proc') / str(pid) / 'status').read_text()
+                            status = [line for line in status.splitlines()
+                                      if line.startswith(('Name:', 'State:', 'Tgid:', 'Pid:', 'PPid:'))]
+                        except OSError as missing:
+                            status = [str(missing)]
+                        print(json.dumps({'cleanup_failed_pid': pid, 'process_status': status}), file=sys.stderr)
+                    trace = trace.tb_next
+                traceback.print_exc()
+                raise
+
+        app._terminate_owned_processes = traced_cleanup
     real_client = app.WorkerClient
     def fixture_client(config, identity, state, **kwargs):
         event('worker_created')

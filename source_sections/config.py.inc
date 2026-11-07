@@ -261,3 +261,4 @@ def check_environment():
             failures.append(f'{package}=={expected}: 未安装')
     if failures:
         raise CrawlerError('environment_invalid', '\n'.join(failures) + '\n安装命令见脚本顶部或 --help。')
+    check_process_environment()

@@ -6,6 +6,7 @@ import configparser
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -34,6 +35,9 @@ def controller():
     args = parser.parse_args()
     if sys.platform != 'linux':
         parser.error('Run this Supervisor scenario on Linux or WSL')
+    compiler = shutil.which('cc')
+    if compiler is None:
+        parser.error('Install a C compiler for the Linux thread-group fixture')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -42,6 +46,9 @@ def controller():
     artifact = output / 'standalone/ctrip_flights_scraper.py'
     artifact.parent.mkdir()
     shutil.copyfile(args.artifact.resolve(), artifact)
+    leader_binary = output / 'leader-zombie'
+    subprocess.run([compiler, '-Wall', '-Wextra', '-pthread',
+                    str(root / 'tests/fixtures/leader_zombie.c'), '-o', str(leader_binary)], check=True)
     app = load_artifact(artifact)
     app._enable_child_subreaper()
     data, markers = output / 'data', output / 'markers'
@@ -57,10 +64,12 @@ def controller():
             '--output', str(data), '--run-id', RUN_ID]
     env = dict(os.environ, CTRIP_LIFECYCLE_ARTIFACT=str(artifact), CTRIP_LIFECYCLE_CONTROL=str(control_path),
                CTRIP_LIFECYCLE_EVENTS=str(events_path), CTRIP_LIFECYCLE_MARKERS=str(markers),
+               CTRIP_LIFECYCLE_LEADER_ZOMBIE=str(leader_binary),
                CTRIP_LIFECYCLE_ARGS=json.dumps(argv), PYTHONFAULTHANDLER='1')
     version = subprocess.check_output([args.supervisord, '--version'], text=True, timeout=5).strip()
     report = {'status': 'running', 'run_id': RUN_ID, 'artifact_sha256': digest(artifact), 'supervisor': version}
     began = time.monotonic()
+    descendant_descriptor = None
     app.atomic_json(report_path, report)
 
     def control(phase, *, release=False, exit_code=None):
@@ -168,8 +177,27 @@ def controller():
             progress = app.read_json(progress_path)
             assert progress['cursor'] == 2 and progress['current']['reserved'] > 0
 
+            descendant = app.read_json(markers / 'kill-ready.json')
+            descendant_pid = descendant['descendant_pid']
+            descendant_process = psutil.Process(descendant_pid)
+            wait_for(lambda: descendant_process.status() == psutil.STATUS_ZOMBIE,
+                     'zombie thread-group leader with surviving thread')
+            assert len(list((Path('/proc') / str(descendant_pid) / 'task').iterdir())) >= 2
+            descendant_descriptor = os.pidfd_open(descendant_pid)
+            descendant_poller = select.poll()
+            descendant_poller.register(descendant_descriptor, select.POLLIN)
+            assert not descendant_poller.poll(0)
+            owner_path = progress_path.with_name('owner.json')
+            wait_for(lambda: app.read_json(owner_path)['processes'].get(str(descendant_pid))
+                     == descendant['descendant_created'], 'production owner registration of live thread group')
+            report['registered_descendant_pid'] = descendant_pid
+
+            # Keep worker EOF cleanup unavailable so only the restarted
+            # production owner-recovery path can retire this registered tree.
+            os.kill(worker_before_kill, signal.SIGSTOP)
             os.kill(second, signal.SIGKILL)
             wait_marker('kill-ready.json', worker_before_kill)
+            assert descendant_poller.poll(0), 'Restart left the previous registered thread group alive'
             third = running_pid()
             assert third > 0 and third not in (first, second)
             assert 'terminated by SIGKILL; not expected' in manager_log()
@@ -198,10 +226,14 @@ def controller():
             report.update(status='passed', managed_pids=[first, second, third], external_sigterm_exit=143,
                           sigkill_restarted=True, managed_stop_without_restart=True,
                           expected_probe_exits=[2, 3], expected_completed_exit=0, cursor=4,
+                          registered_thread_group_terminated=True,
+                          worker_suspended_before_parent_kill=True,
                           original_plan_and_results_unchanged=True)
         except BaseException as error:
             report.update(status='failed', error=repr(error), traceback=traceback.format_exc())
         finally:
+            if descendant_descriptor is not None:
+                os.close(descendant_descriptor)
             remaining = managed_descendants()
             if daemon.poll() is None:
                 daemon.terminate()
@@ -213,7 +245,17 @@ def controller():
                     report.update(status='failed', cleanup_error='Supervisor did not exit within 35 seconds')
             remaining.update(managed_descendants())
             try:
-                app._terminate_owned_processes(remaining, timeout=1)
+                cleanup = []
+                for pid, created in remaining.items():
+                    try:
+                        process = psutil.Process(pid)
+                        if process.create_time() == created:
+                            process.kill()
+                            cleanup.append(process)
+                    except psutil.NoSuchProcess:
+                        continue
+                _, alive = psutil.wait_procs(cleanup, timeout=3)
+                assert not alive, f'Test descendants did not exit: {[process.pid for process in alive]}'
             except Exception as error:
                 report.update(status='failed', descendant_cleanup_error=repr(error))
             report.update(supervisord_exit=daemon.returncode, elapsed_seconds=round(time.monotonic() - began, 3))

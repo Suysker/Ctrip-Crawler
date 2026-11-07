@@ -374,7 +374,7 @@ class BrowserSession:
                               if number in aliases}
         early_limit = next((item for item in traffic["limits"].items() if item[0] in aliases), None)
         traffic["limits"] = dict([early_limit]) if early_limit is not None else {}
-        visited = set().union(*(traffic[kind] for kind in ("sent", "received", "failed")))
+        attempted = set().union(*(traffic[kind] for kind in ("sent", "received", "failed")))
         read_failure = None
 
         def action_ms(until):
@@ -451,7 +451,7 @@ class BrowserSession:
 
         try:
             pump_responses()
-            if targets - visited and time.monotonic() < deadline and not traffic["truncated"]:
+            if targets - attempted and time.monotonic() < deadline and not traffic["truncated"]:
                 locators = page.locator(".flight-item .plane-No")
                 timeout_reason = "page_cards_timeout"
                 try:
@@ -464,7 +464,7 @@ class BrowserSession:
                             break
                         count = await locators.count()
                         if index >= count:
-                            if all(number in visited or requested(number) for number in targets):
+                            if all(requested(number) for number in targets):
                                 break
                             timeout_reason = "page_pagination_timeout"
                             await locators.last.scroll_into_view_if_needed(timeout=action_ms(deadline))
@@ -479,11 +479,10 @@ class BrowserSession:
                                 "count => document.querySelectorAll('.flight-item .plane-No').length > count",
                                 arg=count, timeout=action_ms(deadline))
                             continue
-                        # Share the remaining time across unvisited targets.
-                        # Inspecting, hovering and native request startup spend
-                        # the same slice rather than receiving separate timeouts.
+                        # Give remaining targets a bounded chance to expose an
+                        # interactive card, including later marketing aliases.
                         card_deadline = now + min(self.config.get("action_timeout", 10),
-                                                  (deadline - now) / max(1, len(targets) - len(visited)))
+                                                  (deadline - now) / max(1, len(targets) - len(attempted)))
                         locator = locators.nth(index)
                         index += 1
                         try:
@@ -494,9 +493,9 @@ class BrowserSession:
                             errors.add("page_card_read_timeout")
                             continue
                         operating = aliases.get(number)
-                        if operating is None or operating in visited:
+                        if operating is None or requested(operating):
                             continue
-                        visited.add(operating)
+                        attempted.add(operating)
                         for _ in range(2):
                             await wait_for_change(has_slot, card_deadline)
                             if requested(operating) or time.monotonic() >= card_deadline or traffic["truncated"]:
@@ -508,8 +507,11 @@ class BrowserSession:
                             except BrowserTimeout:
                                 errors.add("page_hover_timeout")
                                 continue
+                            # Native hover delays need the existing action
+                            # timeout even when many targets remain unvisited.
+                            request_deadline = min(deadline, time.monotonic() + self.config.get("action_timeout", 10))
                             await wait_for_change(lambda: requested(operating) or traffic["truncated"],
-                                                  card_deadline)
+                                                  request_deadline)
                             if not requested(operating):
                                 errors.add("page_hover_no_request")
                             break

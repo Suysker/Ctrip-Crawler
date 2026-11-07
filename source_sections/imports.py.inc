@@ -46,7 +46,7 @@ from urllib.parse import urlparse, urlencode
 from zoneinfo import ZoneInfo
 
 SCHEMA_VERSION = 1
-VERSION = '4.1.1'
+VERSION = '4.1.2'
 BROWSER_BUILD = 'official/152.0.4-beta.29'
 RUNTIME_REQUIREMENTS = {
     'camoufox': '0.5.8', 'playwright': '1.60.0', 'fpgen': '1.3.0',

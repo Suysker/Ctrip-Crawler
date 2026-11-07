@@ -1,5 +1,7 @@
 import time
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -150,6 +152,66 @@ finally:
         assert process.status() == psutil.STATUS_ZOMBIE
     finally:
         holder.communicate(timeout=5)
+
+
+@pytest.fixture(scope='module')
+def leader_zombie_binary(tmp_path_factory):
+    if sys.platform != 'linux':
+        pytest.skip('Requires Linux thread groups and pidfds')
+    compiler = shutil.which('cc')
+    if compiler is None:
+        pytest.skip('Requires a C compiler for the Linux thread-group fixture')
+    binary = tmp_path_factory.mktemp('thread-group') / 'leader-zombie'
+    subprocess.run([compiler, '-Wall', '-Wextra', '-pthread',
+                    str(Path(__file__).parent / 'fixtures/leader_zombie.c'), '-o', str(binary)], check=True)
+    return binary
+
+
+@pytest.mark.parametrize('direct_child', [True, False])
+def test_cleanup_terminates_threads_when_group_leader_is_zombie(app, leader_zombie_binary, direct_child):
+    import psutil
+    import select
+
+    if direct_child:
+        holder = subprocess.Popen([str(leader_zombie_binary)])
+        pid = holder.pid
+    else:
+        holder = subprocess.Popen([sys.executable, '-c', '''
+import subprocess
+import sys
+child = subprocess.Popen([sys.argv[1]])
+print(child.pid, flush=True)
+try:
+    sys.stdin.read()
+finally:
+    child.kill()
+    child.wait()
+''', str(leader_zombie_binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        pid = int(holder.stdout.readline())
+    try:
+        process = psutil.Process(pid)
+        deadline = time.monotonic() + 3
+        while process.status() != psutil.STATUS_ZOMBIE and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert process.status() == psutil.STATUS_ZOMBIE
+        assert len(list((Path('/proc') / str(pid) / 'task').iterdir())) >= 2
+        pidfd = os.pidfd_open(pid)
+        try:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            assert not poller.poll(0)
+            began = time.monotonic()
+            app._terminate_owned_processes({pid: process.create_time()}, timeout=0.2)
+            assert poller.poll(0), 'Cleanup returned with a live thread group'
+            assert time.monotonic() - began < 2
+        finally:
+            os.close(pidfd)
+    finally:
+        if direct_child:
+            holder.kill()
+            holder.wait(timeout=3)
+        else:
+            holder.communicate(timeout=3)
 
 
 def test_control_eof_exits_even_when_parent_pid_still_exists_and_event_loop_blocks(app, tmp_path):

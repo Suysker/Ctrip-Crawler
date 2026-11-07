@@ -4,6 +4,8 @@ RECOVERABLE_FAILURES = frozenset({
     'proxy_access_denied', 'proxy_unavailable', 'worker_startup_exhausted',
 })
 PROXY_FAILURES = frozenset({'proxy_access_denied', 'proxy_unavailable'})
+ACCOUNT_FAILURE_STATES = {'needs_auth': 'cooldown', 'challenge': 'cooldown',
+                         'credentials_invalid': 'disabled', 'account_disabled': 'disabled'}
 LEGACY_RECOVERY_DEFAULTS = {'auto_recovery_rounds': 12, 'auto_recovery_cooldown': 300.0}
 
 
@@ -52,6 +54,9 @@ class Runner:
             'at': utc_now(), 'attempt_id': current.get('attempt_id'),
             'worker_generation': self.generation, 'diagnostic': diagnostic,
         }
+        if stage == 'collect' and error.code in ACCOUNT_FAILURE_STATES and self.alias is not None:
+            self.control['last_error']['account_failure'] = {
+                'alias': self.alias, 'pool_revision': self.pool.record(self.alias)['pool_revision']}
         if (current and self.config['auto_recovery_rounds']
                 and (error.code in PROXY_FAILURES or
                      (stage == 'parent.prepare' and error.code in RECOVERABLE_FAILURES))):
@@ -174,6 +179,47 @@ class Runner:
         current = self.control.get('current') or {}
         return error.get('code') if error.get('task_index') == current.get('index') else None
 
+    def _recover_account_failure(self):
+        current = self.control['current']
+        error = self.control.get('last_error') or {}
+        code, alias = error.get('code'), current.get('account_alias')
+        if not self.config['login_allowed'] or alias not in self.pool.config:
+            return None
+        self.pool.reconcile(control=self.control, control_path=self.control_path)
+        blocked = self.control.get('blocked_accounts', {})
+        record = self.pool.record(alias)
+        mutation = record.get('mutation') or {}
+        source, effect = mutation.get('source', {}), mutation.get('effect', {})
+        if (alias in blocked and effect.get('block') is True
+                and source.get('run_id') == self.control.get('run_id')
+                and source.get('task_index') == current['index']
+                and source.get('attempt_id') == current.get('attempt_id')):
+            # The completed block is the switch decision. A later error can
+            # replace the diagnostic while this decision retains its identity.
+            return alias
+        if (code not in ACCOUNT_FAILURE_STATES or error.get('task_index') != current['index']
+                or error.get('attempt_id') != current.get('attempt_id')):
+            return None
+        evidence = error.get('account_failure')
+        if evidence is None:
+            # Existing batches can prove the completed mark through their block.
+            phase = (error.get('diagnostic') or {}).get('stage', '')
+            if (alias not in blocked or blocked[alias].get('reason') != code
+                    or not (phase == 'collect' or phase.startswith('collect.'))):
+                return None
+        else:
+            if (not isinstance(evidence, dict) or evidence.get('alias') != alias
+                    or type(evidence.get('pool_revision')) is not int or evidence['pool_revision'] < 0):
+                raise CrawlerError('state_invalid', '账号失败的恢复证据无效')
+            authenticated = record.get('last_explicit_login') or {}
+            if authenticated.get('pool_revision', -1) > evidence['pool_revision']:
+                return None
+            if alias not in blocked:
+                # Replay a failure interrupted before AccountPool's own journal
+                # published the block. A completed mark is never refreshed.
+                self._mark_account_failure(code, alias=alias)
+        return alias
+
     def _check_stop(self):
         if self.stop_requested:
             raise StopRequested(self.stop_signal)
@@ -267,14 +313,6 @@ class Runner:
             # Inspect every entry before terminating any process. Inspection
             # denial is not evidence that a resource is absent.
             _terminate_owned_processes(matching)
-            for pid, created in matching.items():
-                try:
-                    process = psutil.Process(pid)
-                    if (process.create_time() == created and process.is_running()
-                            and process.status() != psutil.STATUS_ZOMBIE):
-                        raise CrawlerError('process_cleanup', '已记录的自有进程未能退出')
-                except psutil.NoSuchProcess:
-                    continue
         except psutil.AccessDenied as exc:
             raise CrawlerError('process_cleanup', '无法确认或清理已记录进程的权限') from exc
         atomic_json(owner_path, dict(record, processes={}, recovered_at=utc_now()))
@@ -410,20 +448,30 @@ class Runner:
                     raise
         raise CrawlerError('worker_startup_exhausted', '浏览器启动次数已耗尽，进度已保存')
 
-    def _mark_account(self, state, reason, *, seconds=None):
-        if self.alias is None:
+    def _mark_account(self, state, reason, *, seconds=None, alias=None):
+        alias = self.alias if alias is None else alias
+        if alias is None:
             raise CrawlerError('needs_auth', '匿名会话需要认证，请配置账号池')
         until = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat() if seconds else None
-        self.pool.mark(self.alias, state, reason, cooldown_until=until,
+        self.pool.mark(alias, state, reason, cooldown_until=until,
                        control_path=self.control_path, control=self.control,
                        source={'run_id': self.control.get('run_id'), 'task_index': self.control.get('cursor'),
                                'attempt_id': (self.control.get('current') or {}).get('attempt_id')})
 
+    def _mark_account_failure(self, code, *, alias=None):
+        state = ACCOUNT_FAILURE_STATES[code]
+        self._mark_account(state, code, alias=alias,
+                           seconds=self.config['cooldown_seconds'] if state == 'cooldown' else None)
+
+    def _select_account(self):
+        self.pool.reconcile(control=self.control, control_path=self.control_path)
+        return self.pool.select(self.alias or self.control.get('preferred_alias'),
+                                self.control.get('blocked_accounts', {}))
+
     def _choose_account(self):
         if not self.config['login_allowed']:
             return None
-        self.pool.reconcile(control=self.control, control_path=self.control_path)
-        alias = self.pool.select(self.alias or self.control.get('preferred_alias'), self.control.get('blocked_accounts', {}))
+        alias = self._select_account()
         if alias is None:
             reasons = {a: self.pool.record(a)['state'] for a in self.pool.config}
             self.control['pool_summary'] = reasons
@@ -674,6 +722,7 @@ class Runner:
                 self.save()
             while True:
                 self._check_stop()
+                failed_alias = self._recover_account_failure()
                 current = self.control['current']
                 pending = current.get('pending_recovery')
                 if pending:
@@ -685,7 +734,11 @@ class Runner:
                 # A completed cooldown is consumed only by the next dispatch.
                 # Restarting during the wait must not append a second round.
                 if current['attempt_count'] >= current['max_attempts'] or current['work_used'] >= self._task_budget():
-                    if code in RECOVERABLE_FAILURES and self.config['auto_recovery_rounds']:
+                    recoverable = code in RECOVERABLE_FAILURES
+                    if self.config['auto_recovery_rounds'] and not recoverable and failed_alias is not None:
+                        candidate = self._select_account()
+                        recoverable = candidate is not None and candidate != failed_alias
+                    if self.config['auto_recovery_rounds'] and recoverable:
                         self._schedule_recovery(code)
                     else:
                         raise CrawlerError('task_exhausted', '当前任务预算已耗尽；resume 不会重置预算')
@@ -721,19 +774,17 @@ class Runner:
                         raise
                     settle_attempt(self.control, time.monotonic() - began)
                     self._record_failure(exc, 'collect', task['index'])
-                    if exc.code in ('needs_auth', 'challenge') and self.alias is not None:
-                        if self.config['challenge_policy'] == 'wait_then_switch':
+                    if exc.code in ACCOUNT_FAILURE_STATES and self.alias is not None:
+                        if (ACCOUNT_FAILURE_STATES[exc.code] == 'cooldown'
+                                and self.config['challenge_policy'] == 'wait_then_switch'):
                             try:
                                 self._authenticate(manual=True)
                                 continue
                             except CrawlerError as auth_error:
                                 if auth_error.code not in ('needs_auth', 'auth_timeout', 'auth_failed', 'worker_timeout', 'response_timeout', 'account_unavailable'):
                                     raise
-                        self._mark_account('cooldown', exc.code, seconds=self.config['cooldown_seconds'])
-                        self._close_worker()
-                        continue
-                    if exc.code in ('credentials_invalid', 'account_disabled') and self.alias is not None:
-                        self._mark_account('disabled', exc.code)
+                        else:
+                            self._mark_account_failure(exc.code)
                         self._close_worker()
                         continue
                     if exc.code == 'rate_limited':
